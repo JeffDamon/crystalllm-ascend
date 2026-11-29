@@ -13,7 +13,6 @@ import typing
 from collections import defaultdict
 from contextlib import ContextDecorator
 from pathlib import Path
-from typing import Self
 
 import torch
 
@@ -190,7 +189,7 @@ class CrystalTimers:
             cls._timers[name] = kind(name, **kwargs)
         return cls._timers[name]
 
-    def __new__(cls, *args, **kwargs) -> Self:
+    def __new__(cls, *args, **kwargs) -> CrystalTimers:
         """Create or return the singleton instance."""
         if cls._instance is None:
             cls._instance = super().__new__(cls)
@@ -207,6 +206,7 @@ class CrystalTimers:
         *,
         record_host_time=False,
         record_device_time=True,
+        device_type: str = "cuda",
         step_start: int | None = None,
         step_end: int | None = None,
         handlers: list[CrystalTimers.Handler] | None = None,
@@ -215,13 +215,25 @@ class CrystalTimers:
 
         Args:
             record_host_time (bool): Whether to record host (CPU) time
-            record_device_time (bool): Whether to record device (GPU) time
+            record_device_time (bool): Whether to record accelerator time
+            device_type (str): Event backend, "cuda" or "npu". Select the
+                process's current device before starting the first timer.
             step_start (int): Starting step for profiling
             step_end (int): Ending step for profiling
             handlers (list[CrystalTimers.Handler] | None): Output handlers
         """
         self._record_host_time = record_host_time
         self._record_device_time = record_device_time
+        if device_type not in ("cuda", "npu"):
+            raise ValueError(f"Unsupported CrystalTimers device_type: {device_type!r}")
+        self._device_module = None
+        if record_device_time:
+            if device_type == "npu":
+                from torch_npu import npu
+
+                self._device_module = npu
+            else:
+                self._device_module = torch.cuda
 
         self._step = 0
         self._step_start = step_start
@@ -240,8 +252,8 @@ class CrystalTimers:
 
         self._timer_start_ts: dict[int, dict[CrystalTimer, list[int]]] = _default_dict_dict_list()
         self._timer_stop_ts: dict[int, dict[CrystalTimer, list[int]]] = _default_dict_dict_list()
-        self._timer_start_events: dict[int, dict[CrystalTimer, list[torch.cuda.Event]]] = _default_dict_dict_list()
-        self._timer_stop_events: dict[int, dict[CrystalTimer, list[torch.cuda.Event]]] = _default_dict_dict_list()
+        self._timer_start_events: dict[int, dict[CrystalTimer, list[torch.Event]]] = _default_dict_dict_list()
+        self._timer_stop_events: dict[int, dict[CrystalTimer, list[torch.Event]]] = _default_dict_dict_list()
 
     def __call__(self, name: str | None = None, kind: type[CrystalTimer] = CrystalTimer, **kwargs) -> CrystalTimer:
         """Get or create a timer (callable interface).
@@ -257,7 +269,7 @@ class CrystalTimers:
         return CrystalTimers.get_timer(name, kind, **kwargs)
 
     def start_timer(self, timer: CrystalTimer) -> None:
-        """Start a timer by recording CUDA event.
+        """Start a timer by recording the selected clocks.
 
         Args:
             timer (CrystalTimer): Timer to start
@@ -273,15 +285,15 @@ class CrystalTimers:
             ts = time.perf_counter_ns()
             self._timer_start_ts[self._step][timer].append(ts)
         # Device side
-        if self._record_device_time:
-            cuda_event = torch.cuda.Event(enable_timing=True)
-            cuda_event.record()
-            self._timer_start_events[self._step][timer].append(cuda_event)
+        if self._device_module is not None:
+            event = self._device_module.Event(enable_timing=True)
+            event.record()
+            self._timer_start_events[self._step][timer].append(event)
 
         self._timer_status[timer.name] = CrystalTimers.Status.STARTED
 
     def stop_timer(self, timer: CrystalTimer):
-        """Stop a timer by recording CUDA event.
+        """Stop a timer by recording the selected clocks.
 
         Args:
             timer (CrystalTimer): Timer to stop
@@ -297,10 +309,10 @@ class CrystalTimers:
             ts = time.perf_counter_ns()
             self._timer_stop_ts[self._step][timer].append(ts)
         # Device side
-        if self._record_device_time:
-            cuda_event = torch.cuda.Event(enable_timing=True)
-            cuda_event.record()
-            self._timer_stop_events[self._step][timer].append(cuda_event)
+        if self._device_module is not None:
+            event = self._device_module.Event(enable_timing=True)
+            event.record()
+            self._timer_stop_events[self._step][timer].append(event)
 
         self._timer_status[timer.name] = CrystalTimers.Status.STOPPED
 
@@ -308,7 +320,7 @@ class CrystalTimers:
         """Calculate durations."""
         if not self._record_host_time and not self._record_device_time:
             return {}
-        # Calculate durations from timestamp and CUDA events
+        # Event.elapsed_time returns milliseconds on both CUDA and NPU.
         step_timer_durs: dict[int, dict[CrystalTimer, list[list[int]]]] = {
             step: {timer: [[-1, -1] for _ in range(len(data))] for timer, data in timer_data.items()}
             for step, timer_data in (
@@ -340,7 +352,8 @@ class CrystalTimers:
 
     def stop(self) -> None:
         """Stop and handle profiling."""
-        torch.cuda.synchronize()
+        if self._device_module is not None:
+            self._device_module.synchronize()
         step_timer_durs = self.gather_result()
         # Print results using handlers
         for handler in self._handlers:

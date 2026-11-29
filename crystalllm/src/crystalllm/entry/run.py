@@ -15,12 +15,10 @@ import logging
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..coordinator import CrystalServer
-from ..coordinator.protocol import ReplyCode, describe_reply_code
-from ..planning.util import adjust_graph_dir
-from ..replay.util import generate_graph_cache
+if TYPE_CHECKING:
+    from ..coordinator import CrystalServer
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +35,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="crystalllm run",
         description="CrystalLLM run entry point for distributed training emulation",
+        epilog="For native HCCL or Gloo training, use crystalllm run --backend {hccl,gloo} --help.",
     )
 
     # Positional argument: mode
@@ -710,6 +709,9 @@ def baseline_mode(args: argparse.Namespace) -> int:
     Returns:
         Exit code (0 for success)
     """
+
+    from ..coordinator import CrystalServer
+    from ..coordinator.protocol import ReplyCode, describe_reply_code
     logger.info("Running baseline mode with %s nodes", args.target_nodes)
 
     # Start CrystalServer
@@ -862,6 +864,9 @@ def capture_mode(args: argparse.Namespace) -> int:
     Returns:
         Exit code (0 for success, non-zero for failure)
     """
+
+    from ..coordinator import CrystalServer
+    from ..coordinator.protocol import ReplyCode, describe_reply_code
     logger.info(
         "Running capture mode with %s target nodes using %s available nodes", args.target_nodes, args.available_nodes
     )
@@ -1053,6 +1058,9 @@ def _run_emulate(
             node IDs that a specific assistant should emulate. If None, uses single
             assistant mode (backward compatible).
     """
+
+    from ..coordinator.protocol import ReplyCode, describe_reply_code
+    from ..replay.util import generate_graph_cache
     # Backward compatible defaults
     if sandbox_target_nodes is None:
         sandbox_target_nodes = list(range(len(sandbox_nodes)))
@@ -1330,6 +1338,8 @@ def emulate_mode(args: argparse.Namespace) -> int:
     Returns:
         Exit code (0 for success, non-zero for failure)
     """
+
+    from ..coordinator import CrystalServer
     sandbox_nodes = list(args.sandbox_nodes)
     logger.info("Emulate mode does not resume from partial logs; running all sandbox nodes: %s", sandbox_nodes)
 
@@ -1466,6 +1476,9 @@ def planning_mode(args: argparse.Namespace) -> int:
     Returns:
         Exit code (0 for success, non-zero for failure)
     """
+
+    from ..coordinator import CrystalServer
+    from ..planning.util import adjust_graph_dir
     logger.info("Running planning mode target sandbox_nodes=%s", args.sandbox_nodes)
 
     # Start CrystalServer
@@ -1630,6 +1643,14 @@ def main() -> int:
     Returns:
         Exit code (0 for success, non-zero for failure)
     """
+    # Native training uses torchrun and does not require the NCCL coordinator.
+    launcher_args = sys.argv[1:]
+    option_args = launcher_args[:launcher_args.index("--")] if "--" in launcher_args else launcher_args
+    if any(arg == "--backend" or arg.startswith("--backend=") for arg in option_args):
+        from .native import main as native_main
+
+        return native_main(launcher_args)
+
     # Setup logging
     logging.basicConfig(
         level=logging.INFO,

@@ -13,11 +13,18 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 import torch.distributed as dist
 from torch.distributed.distributed_c10d import _world  # noqa: PLC2701
+
+
+class TimingEvent(Protocol):
+    """Timing operations shared by CUDA and TorchNPU device events."""
+
+    def record(self) -> None: ...
+    def elapsed_time(self, end_event: TimingEvent) -> float: ...
 
 
 @dataclass(frozen=True)
@@ -72,8 +79,8 @@ class CrystalRuntimeProfilerIssueWaitSpan:
     step: int
     channel: str
     trace_comm_index: int
-    start_event: torch.cuda.Event
-    end_event: torch.cuda.Event | None
+    start_event: TimingEvent
+    end_event: TimingEvent | None
     async_op: bool = False
 
 
@@ -202,10 +209,12 @@ class CrystalRuntimeProfiler:
         step_end: int,
         max_connections: int = 8,
         ignore_async_issue_wait: bool = False,
+        device_type: str = "cuda",
     ) -> None:
         """Initialize profiler state and output configuration.
 
         Args:
+            device_type: Device event backend. HCCL uses issue-to-resume timing for communication.
             rank: Global rank writing the result file.
             profiler_dir: Directory receiving ``runtime_profiler_{rank}.json.gz``.
             step_start: First step (inclusive) of the profiling window.
@@ -221,8 +230,17 @@ class CrystalRuntimeProfiler:
                 keep the entry positions (the graph loader tolerates shorter
                 arrays) but the async entries are never appended.
         """
-        if not torch.cuda.is_available():
-            raise RuntimeError("CrystalRuntimeProfiler requires CUDA")
+        if device_type == "npu":
+            import torch_npu  # noqa: F401 -- registers torch.npu on supported PyTorch builds
+
+            self._device = torch.npu
+        elif device_type == "cuda":
+            self._device = torch.cuda
+        else:
+            raise ValueError(f"unsupported profiler device: {device_type}")
+        if not self._device.is_available():
+            raise RuntimeError(f"CrystalRuntimeProfiler requires an available {device_type.upper()} device")
+        self._device_type = device_type
 
         self.rank = rank
         self.profiler_dir = Path(profiler_dir)
@@ -241,8 +259,8 @@ class CrystalRuntimeProfiler:
         self._slots: dict[str, list[CrystalRuntimeProfilerCommSlot]] = defaultdict(list)
         self._completions: list[dict[str, object]] = []
         self._errors: list[str] = []
-        self._proc_start_events: dict[int, dict[int, torch.cuda.Event]] = defaultdict(dict)
-        self._proc_stop_events: dict[int, dict[int, torch.cuda.Event]] = defaultdict(dict)
+        self._proc_start_events: dict[int, dict[int, TimingEvent]] = defaultdict(dict)
+        self._proc_stop_events: dict[int, dict[int, TimingEvent]] = defaultdict(dict)
 
         if self._max_connections == 1:
             print(
@@ -288,30 +306,30 @@ class CrystalRuntimeProfiler:
     def step_stop(self) -> None:
         """End-of-step no-op kept so callers can bracket every step symmetrically."""
 
-    def start_proc_span(self, span_index: int) -> torch.cuda.Event | None:
-        """Record a timing CUDA event at the start of the computation span.
+    def start_proc_span(self, span_index: int) -> TimingEvent | None:
+        """Record a timing device event at the start of the computation span.
 
         The event is returned so the runtime context can reuse it as the end point
         of an issue-wait duration; None when the profiler window is closed.
         """
         if not self._active:
             return None
-        event = torch.cuda.Event(enable_timing=True)
+        event = self._device.Event(enable_timing=True)
         event.record()
         self._proc_start_events[self._step][span_index] = event
         return event
 
-    def stop_proc_span(self, span_index: int) -> torch.cuda.Event | None:
-        """Record a timing CUDA event at the end of the computation span.
+    def stop_proc_span(self, span_index: int) -> TimingEvent | None:
+        """Record a timing device event at the end of the computation span.
 
-        Both events are enqueued on the current CUDA stream, so the pair measures
-        GPU time and ignores host-side launch gaps. The event is returned so the
+        Both events are enqueued on the current device stream, so the pair measures
+        device-stream time. The event is returned so the
         runtime context can reuse it as the start point of an issue-wait duration;
         None when the profiler window is closed.
         """
         if not self._active:
             return None
-        event = torch.cuda.Event(enable_timing=True)
+        event = self._device.Event(enable_timing=True)
         event.record()
         self._proc_stop_events[self._step][span_index] = event
         return event
@@ -325,7 +343,7 @@ class CrystalRuntimeProfiler:
         communication, so all durations come from issue-wait measurements instead
         (see ``record_issue_wait_comm_span``).
         """
-        if self._max_connections == 1:
+        if self.uses_issue_wait_timing:
             return []
         prepared: list[str] = []
         for group in groups:
@@ -341,11 +359,12 @@ class CrystalRuntimeProfiler:
     def uses_issue_wait_timing(self) -> bool:
         """Whether communications are measured through issue-wait durations.
 
-        True under ``max_connections == 1``, where no ProcessGroup gets collectives
+        HCCL uses issue-wait timing without requiring patched NCCL completion hooks.
+        Also true under ``max_connections == 1``, where no ProcessGroup gets collectives
         timing at all because its timing events would serialize the overlapped
         communications.
         """
-        return self._max_connections == 1
+        return self._device_type == "npu" or self._max_connections == 1
 
     def record_issue_wait_comm_span(
         self,
@@ -353,8 +372,8 @@ class CrystalRuntimeProfiler:
         step: int,
         channel: str,
         trace_comm_index: int,
-        start_event: torch.cuda.Event,
-        end_event: torch.cuda.Event,
+        start_event: TimingEvent,
+        end_event: TimingEvent,
         async_op: bool = False,
     ) -> None:
         """Record one issue-wait duration between two already recorded CUDA events.
@@ -380,7 +399,7 @@ class CrystalRuntimeProfiler:
         )
 
     def record_unwaited_comm_span(
-        self, *, step: int, channel: str, trace_comm_index: int, start_event: torch.cuda.Event
+        self, *, step: int, channel: str, trace_comm_index: int, start_event: TimingEvent
     ) -> None:
         """Record one asynchronous communication that its step ended without a wait.
 
@@ -471,7 +490,7 @@ class CrystalRuntimeProfiler:
         "comm": {channel: [ns, ...]}}}``. Raises when any hook failed or when the
         slot/completion sequences of a group do not match one to one.
         """
-        torch.cuda.synchronize()
+        self._device.synchronize()
         with self._lock:
             slots = {key: list(value) for key, value in self._slots.items()}
             completions = list(self._completions)

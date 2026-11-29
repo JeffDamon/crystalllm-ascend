@@ -13,6 +13,46 @@ python -m crystal_ascend.preflight --expected-cann 9.2.0 --min-devices 8
 
 预检会检查 NPU 枚举、CANN 版本及 HCCL 后端和动态库是否可用。实际进程之间的连通性由下面的分布式运行来验证。若只想运行 CPU 回归，在安装了 PyTorch、NumPy 和 Gloo 的环境中使用 `DEVICE=cpu` 或 `--device cpu`，可跳过 NPU 预检。
 
+## 通过原项目入口运行训练脚本
+
+在 8 张 Ascend950DT、CANN/HCCL 9.2.0、PyTorch 2.10.0 和 TorchNPU 2.10.0.post7 上实测。目标机器若有对应版本，无需重新安装 Toolkit。原入口会使用当前 Python 环境及仓库里的源码。
+
+```bash
+bash ascend/run_native_lm.sh runs/lm --steps 12 --warmup-steps 2 \
+    --seq-len 32 --width 64 --heads 4 --batch-size 4 --accum-steps 2
+```
+
+这个实验训练一个字节级因果 Transformer。每个 rank 使用自己的文本分片，累积两个 microbatch 的梯度，执行同步 FP32 SUM，按原数据并行度取平均并执行带动量的 SGD。每次更新后，独立校验器加载全量参数，并比较保留 rank 的本地和全局损失。基线与回放使用同一个脚本、数据、随机种子和逻辑并行度。默认以 8 卡录制，以 5 卡和 2 卡回放；可通过 `LOGICAL_RANKS`、`REPLAY_RANKS` 调整。每次生成新的 `check-*.json`，记录容差、各步偏差和稳态耗时中位数。单机实测包括代理准备数据、通信和一致性检查的开销，随张量大小、磁盘和参与者数变化。
+
+调用自己的脚本时，在初始化好训练环境的仓库根目录执行下列形式。选项 `--` 之后的参数交给训练脚本。录制与回放之间必须保持模型、输入和显式归约顺序一致。
+
+```bash
+entry=(bash crystalllm/scripts/crystalllm run --backend hccl)
+train=(--train-script-path ascend/examples/tiny_lm.py)
+"${entry[@]}" baseline --nproc-per-node 8 "${train[@]}" -- --output-dir runs/base
+"${entry[@]}" capture --nproc-per-node 8 "${train[@]}" --trace-dir runs/trace -- --output-dir runs/capture
+"${entry[@]}" emulate --nproc-per-node 5 "${train[@]}" --trace-dir runs/trace -- --output-dir runs/replay
+python ascend/examples/compare_tiny_lm.py runs/base runs/replay
+```
+
+训练代码通过 `from crystalllm.integration.native import get_training_context` 获取 `ctx`。`ctx.rank` 和 `ctx.logical_world_size` 用于分片和梯度平均，`ctx.device` 指定本进程设备，`ctx.all_reduce(tensor)` 录制或回放显式同步 SUM。将每个迭代放入 `with ctx.step():`，即可在独立的 HCCL 基线作业中打开上游图记录和 NPU 事件计时。下例产生 `graph/`、`trace/` 和 `runtime_profiler/`。同步通信时长覆盖从发起到后续计算恢复的区间。
+
+```bash
+"${entry[@]}" baseline --nproc-per-node 2 "${train[@]}" --profile-dir runs/profile \
+    -- --output-dir runs/profile-baseline --steps 4 --warmup-steps 1
+```
+
+### 专家并行与可变长度 AllToAll
+
+```bash
+EXAMPLE=tiny_moe LOGICAL_RANKS=8 REPLAY_RANKS="5 2" \
+  bash ascend/run_native_lm.sh runs/moe --steps 8 --warmup-steps 2 --tokens-per-rank 17 --width 16
+```
+
+`tiny_moe.py` 在每个逻辑 rank 上训练一个专家，用固定哈希将文本 token 分派给专家。每个训练步有四次可变分片的 AllToAll，分别用于前向的 token 分发与结果返回，以及反向的梯度交换。缩卡后，保留 rank 之间仍直接通信，代理在同一个物理 HCCL 组中收发其他逻辑 rank 的分片。独立校验器检查每个保留 rank 的路由、本地损失、梯度和更新后权重。该示例的嵌入层、专家和分类头均为各 rank 本地训练，采用固定路由；可学习路由器、负载均衡损失和生产 MoE 模型需要另行接入。
+
+自定义脚本在三个阶段都指定 `--collectives mixed`，可按相同顺序调用 `ctx.all_reduce(tensor)` 和 `ctx.all_to_all_single(output, input, output_split_sizes=..., input_split_sizes=...)`。AllToAll 支持连续 FP32 张量，各 rank 的行宽相同，首维和各对端分片行数可变，可包含零长度分片。录制文件 `collective_trace.json` 保存操作序列及分片矩阵。缺席 rank 之间的通信由录制数据表示。原版图和 NPU 事件的 `--profile-dir` 选项当前覆盖 SUM 基线。
+
 ## 流水线训练与回放
 
 ```bash
@@ -106,4 +146,4 @@ launch=(torchrun --nnodes=2 --nproc-per-node=1 --node-rank="$NODE_RANK"
 
 已在 CPU/Gloo 上运行 2 进程 FP32、4 进程 BF16 的流水线基线、录制及回放，逐步检查沙箱参数更新。另以 4 个逻辑 rank 录制流水线，用 3 个物理进程回放，逐步验证了两个沙箱的指纹。SUM 的独立示例用 4 个进程录制、2 个进程回放，逐 rank 核对结果。上游的图读取器能加载这些流水线的导出文件。安装 `pytest` 后，可从根目录运行 `python -m pytest -q ascend/tests`，其中包含本地多进程测试。
 
-本次实现针对单通信组 SUM 与双阶段稠密流水线。950DT 的 HCCL 通信、峰值显存、回放时序误差、双机行为，以及上游自定义 NCCL 的完整逻辑通信组、MoE AllToAll、Megatron 集成，都需要分别验证或继续移植。
+在 950DT 上分别以 8 卡执行 Transformer 梯度 SUM 和固定路由 MoE 变长 AllToAll 的基线与录制，两种模型都通过了 5 卡及 2 卡回放的逐步数值校验。另实测了 8 卡 BF16 流水线、5 卡共享辅助进程回放，以及 4 卡录制、2 卡回放的 HCCL SUM。流水线执行图能从上游读取器载入。单机上的数值正确性和时序接近程度需要分别判断，特别是小张量的专家路由，代理和校验开销可能超过原通信耗时。原版 Megatron 集成、任意逻辑通信组、大规模时序复现及双机拓扑仍需分别实现或验证。

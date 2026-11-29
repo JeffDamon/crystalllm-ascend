@@ -70,6 +70,8 @@ def _read_tensor(archive: ZipFile, step: int, kind: str, shape: tuple[int, ...])
         payload = archive.read(record)
     except (KeyError, OSError, BadZipFile) as exc:
         raise SumTraceError(f"missing or corrupt payload for SUM {step} {kind}") from exc
+    if not payload:
+        return torch.empty(shape, dtype=torch.float32)
     return torch.frombuffer(bytearray(payload), dtype=torch.float32).reshape(shape)
 
 
@@ -96,6 +98,9 @@ class SumTrace:
     physical rank supplies the sum of all remaining archived operands.
     Comparisons use the requested rtol and atol for FP32 reassociation.
     """
+
+    format = FORMAT
+    manifest_name = MANIFEST
 
     @classmethod
     def capture(cls, path: str | Path, *, device=None) -> SumTrace:
@@ -152,11 +157,11 @@ class SumTrace:
 
     def _read_manifest(self) -> dict:
         try:
-            with (self.directory / MANIFEST).open(encoding="utf-8") as handle:
+            with (self.directory / self.manifest_name).open(encoding="utf-8") as handle:
                 manifest = json.load(handle)
         except (OSError, ValueError) as exc:
             raise SumTraceError("no readable completed SUM capture") from exc
-        if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
+        if not isinstance(manifest, dict) or manifest.get("format") != self.format:
             raise SumTraceError("unsupported SUM capture format")
         identity = manifest.get("capture_id")
         if not isinstance(identity, str) or len(identity) != 32 or any(c not in "0123456789abcdef" for c in identity):
@@ -304,6 +309,13 @@ class SumTrace:
         for _ in self.shapes:
             self._all_reduce(None)
 
+    def _manifest(self):
+        return {
+            "format": self.format, "capture_id": uuid4().hex,
+            "logical_world_size": self.logical_world_size, "device_type": self.device.type,
+            "dtype": "float32", "shapes": self.shapes,
+        }
+
     def __exit__(self, exc_type, error, traceback) -> None:
         self._active = False
         try:
@@ -327,14 +339,7 @@ class SumTrace:
                             for rank in range(self.logical_world_size)
                         ):
                             raise SumTraceError("missing rank archives; use a shared directory for capture")
-                        write_json(self.directory / MANIFEST, {
-                            "format": FORMAT,
-                            "capture_id": uuid4().hex,
-                            "device_type": self.device.type,
-                            "dtype": "float32",
-                            "logical_world_size": self.logical_world_size,
-                            "shapes": self.shapes,
-                        })
+                        write_json(self.directory / self.manifest_name, self._manifest())
                 except Exception as exc:
                     error = exc
                 self._agree(_Phase.PUBLISHED, error=error)

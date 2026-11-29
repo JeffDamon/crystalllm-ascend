@@ -48,7 +48,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
-import torch
 from typing_extensions import ParamSpec, Self
 
 from ..planning import (
@@ -64,7 +63,7 @@ from ..planning import (
     SpanType,
 )
 from ..util import is_truthy_value
-from .profiler import CrystalRuntimeProfiler
+from .profiler import CrystalRuntimeProfiler, TimingEvent
 from .rendezvous import replay_rendezvous
 
 _T = TypeVar("_T")
@@ -93,7 +92,7 @@ class _IssueWaitMeasurement:
     channel: str
     step: int
     async_op: bool
-    start_event: torch.cuda.Event
+    start_event: TimingEvent
 
 
 class CrystalRuntimeContext:
@@ -141,7 +140,9 @@ class CrystalRuntimeContext:
         self._step = 0
         # CUDA_DEVICE_MAX_CONNECTIONS bounds how many channels the GPU can overlap;
         # the graph builder turns it into a serialization dependency when it is 1.
-        self._max_connections: int = int(os.getenv("CUDA_DEVICE_MAX_CONNECTIONS", "8"))
+        self._max_connections: int = int(
+            os.getenv("CRYSTAL_GRAPH_MAX_CONNECTIONS", os.getenv("CUDA_DEVICE_MAX_CONNECTIONS", "8"))
+        )
         self._analysis_step_start: int | None = None
         self._analysis_step_end: int | None = None
 
@@ -205,6 +206,7 @@ class CrystalRuntimeContext:
                 step_end=self._analysis_step_end,
                 max_connections=self._max_connections,
                 ignore_async_issue_wait=ignore_async_issue_wait,
+                device_type=os.getenv("CRYSTAL_RUNTIME_PROFILER_DEVICE", "cuda"),
             )
             print("Crystal runtime profiler initialized!")
         else:
@@ -490,9 +492,9 @@ class CrystalRuntimeContext:
         # Stop event of the proc span closed at manager entry (None without an
         # active profiler); reused as the issue-wait start event when the
         # manager's comm span is created at exit.
-        self._span_coalescing_entry_stop_event: torch.cuda.Event | None = None
+        self._span_coalescing_entry_stop_event: TimingEvent | None = None
 
-    def _open_proc_span(self, prev_span_ids: list[CrystalGSpanId]) -> torch.cuda.Event | None:
+    def _open_proc_span(self, prev_span_ids: list[CrystalGSpanId]) -> TimingEvent | None:
         """Open a new computation span chained on the given predecessor span IDs.
 
         The span is indexed by ``_span_proc_count`` (not advanced until the span
@@ -508,7 +510,7 @@ class CrystalRuntimeContext:
             start_event = self._runtime_profiler.start_proc_span(self._span_proc_count)
         return start_event
 
-    def _close_proc_span(self) -> tuple[CrystalGSpanId | None, torch.cuda.Event | None]:
+    def _close_proc_span(self) -> tuple[CrystalGSpanId | None, TimingEvent | None]:
         """Close the open computation span and return ``(span_id, stop_event)``.
 
         The ID is allocated even in profiler-only mode (where no graph is written),
@@ -546,7 +548,7 @@ class CrystalRuntimeContext:
         proc_span_id: CrystalGSpanId | None,
         *,
         async_op: bool,
-        issue_wait_start_event: torch.cuda.Event | None = None,
+        issue_wait_start_event: TimingEvent | None = None,
     ) -> CrystalGSpanId:
         """Allocate one comm span ID and defer the next proc span after it.
 
@@ -902,7 +904,7 @@ class CrystalRuntimeContext:
         comm_span_id: CrystalGSpanId,
         channel: str,
         async_op: bool,
-        start_event: torch.cuda.Event | None,
+        start_event: TimingEvent | None,
     ) -> None:
         """Create the pending issue-wait measurement of one communication, if qualified.
 
@@ -924,7 +926,7 @@ class CrystalRuntimeContext:
             start_event=start_event,
         )
 
-    def cond_settle_pending_issue_wait(self, start_event: torch.cuda.Event | None) -> None:
+    def cond_settle_pending_issue_wait(self, start_event: TimingEvent | None) -> None:
         """Settle the pending measurement once the real launch returned.
 
         A synchronous communication ends here: the just recorded start event is its
@@ -957,7 +959,7 @@ class CrystalRuntimeContext:
         )
 
     def cond_settle_in_flight_issue_wait(
-        self, comm_span_id: CrystalGSpanId, start_event: torch.cuda.Event | None
+        self, comm_span_id: CrystalGSpanId, start_event: TimingEvent | None
     ) -> None:
         """Settle the in-flight measurement of one communication after its wait.
 

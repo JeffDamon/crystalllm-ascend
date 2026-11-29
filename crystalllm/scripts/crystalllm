@@ -38,6 +38,22 @@ case "$SUBCOMMAND" in
         ;;
 esac
 
+# The HCCL/Gloo launcher runs in the caller's active PyTorch environment.
+# A source checkout supplies the two Python packages without compiling NCCL.
+if [[ "$SUBCOMMAND" == run ]]; then
+    for option in "${@:2}"; do
+        [[ "$option" == -- ]] && break
+        if [[ "$option" == --backend || "$option" == --backend=* ]]; then
+            source_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+            if [[ -f "$source_root/crystalllm/src/crystalllm/entry/native.py" ]]; then
+                export PYTHONPATH="$source_root/crystalllm/src:$source_root/ascend${PYTHONPATH:+:$PYTHONPATH}"
+            fi
+            shift
+            exec python -m "$ENTRY_MODULE" "$@"
+        fi
+    done
+fi
+
 # Function to extract --crystal-workspace value from arguments
 get_workspace() {
     local workspace="."
