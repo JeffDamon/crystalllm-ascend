@@ -1,6 +1,6 @@
 # CrystalLLM — Reproduction Artifact
 
-For the project overview and paper, see the [project README](README.md).
+For the project overview and paper, see the [upstream project README](README.upstream.md).
 
 CrystalLLM emulates large-scale Megatron-LM MoE training on a small physical
 cluster. Instead of running the full GPU cluster for real, one **sandbox** node

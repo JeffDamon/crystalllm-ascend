@@ -1,109 +1,30 @@
-# CrystalLLM
+# CrystalLLM on Ascend
 
-**Faithful emulation of large-scale LLM training on a small GPU cluster.**
+这是 [AlibabaResearch/CrystalLLM](https://github.com/AlibabaResearch/CrystalLLM) 的实验性昇腾移植，目标环境是 **Ascend 950DT、CANN 9.2.0、PyTorch 和 HCCL**。CrystalLLM 研究如何在较小的物理集群上复现大规模训练的一部分。沙箱进程运行真实的模型和优化器，辅助进程根据先前录制的执行记录，重现对端的通信和计算等待。
 
-CrystalLLM lets researchers and engineers study a training job at its intended
-logical scale while executing only selected ranks on physical GPUs. It captures
-the job's execution and communication dependencies, runs the ranks of interest
-in a **sandbox**, and replays the remaining ranks on **assistant** GPUs. The
-sandbox executes the real training stack and communicates with virtual peers,
-so it can be inspected with standard profiling and debugging tools.
+昇腾实现位于 [`ascend/`](ascend/README.md)。当前版本可录制小型稠密网络的双阶段流水线，用一个辅助进程回放多条流水线的第二段，也能用较少的物理进程复现 SUM 归约。CPU/Gloo 已实测。950DT 上的 HCCL 正确性、显存占用和计时误差有待实测。上游 Megatron/MoE 训练集成、任意逻辑通信组虚拟化和大规模性能复现仍属于后续工作。
 
-This repository provides the CrystalLLM runtime, customized NCCL,
-training-stack patches, and reproduction scripts.
-
-[Paper](https://doi.org/10.1145/3830418.3843852) ·
-[Artifact guide](README.artifact.md) ·
-[Changelog](CHANGELOG.md) ·
-[Issues](https://github.com/AlibabaResearch/CrystalLLM/issues)
-
-## What you can do with CrystalLLM
-
-- **Evaluate training configurations:** compare parallelism, recomputation, and
-  optimizer-offloading choices using the target job's execution structure.
-- **Inspect memory behavior:** observe allocation, fragmentation, and
-  out-of-memory behavior on the sandbox ranks.
-- **Profile and debug the training stack:** use PyTorch Profiler, NVIDIA Nsight
-  Systems, and other tools in an isolated, repeatable environment.
-- **Investigate performance anomalies:** compare a sandbox node's behavior
-  against the job's captured baseline.
-
-## How it works
-
-The implementation exposes three stages:
-
-| Stage | Purpose | Output |
+| 想验证什么 | 入口 | 可观察的结果 |
 | --- | --- | --- |
-| `capture` | Multiplex logical ranks onto the available GPUs and record operations and dependencies. | Per-rank traces and execution graphs. |
-| `planning` | Execute selected slices with real sandbox ranks and virtual peers to collect operation timings. | Runtime profiles used by replay. |
-| `emulate` | Run the ranks of interest with timed replay of their virtual peers. | Training logs, timings, and profiling data. |
+| 训练回放能否还原沙箱的更新 | `crystal_ascend.workload` | 基线、录制和回放使用相同输入。逐步比较激活、梯度与更新后参数的 SHA-256 |
+| 多个训练沙箱能否共用一张辅助卡 | `crystal_ascend.compact_pp` | 每条流水线保留第一段，单个辅助 rank 顺序服务所有沙箱，逐步核对录制时的指纹 |
+| 减少归约进程后能否得到相同结果 | `crystal_ascend.reduce_proxy`、`crystal_ascend.sum_trace` | 用真实物理组执行 AllReduce。提供可逐字节核对的示例，以及接入训练脚本的 FP32 SUM 接口 |
+| 回放对时间和显存有什么影响 | `crystal_ascend.report` | 每个沙箱 rank 的迭代中位数、P95、分方向通信 P95、NPU 已分配和预留显存峰值 |
+| 如何用上游工具分析这次运行 | `crystal_ascend.graph_export` | 将各 rank 的执行区间、通信对端及依赖导出为上游 CrystalGraph 可加载的文件 |
+| 运行前驱动栈是否可用 | `crystal_ascend.preflight` | 检查 CANN 版本、可见 NPU 数、HCCL 动态库及 PyTorch 后端 |
 
-A **coordinator** orchestrates these stages. Sandbox GPUs run training;
-assistant GPUs replay virtual ranks using the customized NCCL implementation.
-For the bundled 512-rank examples, the setup uses two homogeneous eight-GPU
-client nodes; the coordinator can share a client host. Larger tightly coupled
-parallelism groups can require additional sandbox and assistant resources.
+## 在单台 8 卡机器上开始
 
-## Getting started
+在已经激活配套 CANN 和 TorchNPU 的 Linux 环境中，从仓库根目录执行。下面先检查 8 张卡，再用 2 张卡跑最小流水线。
 
 ```bash
-git clone https://github.com/AlibabaResearch/CrystalLLM.git
-cd CrystalLLM
+python -m pip install --no-deps -e ./ascend
+python -m crystal_ascend.preflight --expected-cann 9.2.0 --min-devices 8
+bash ascend/run_pp.sh runs/pp2
 ```
 
-Follow the **[artifact guide](README.artifact.md)** for the complete environment
-setup, NCCL build, training-stack patches, client startup, and
-`capture → planning → emulate` workflow. The guide uses the clone directory
-`CrystalLLM/` and creates a sibling workspace for runtime outputs.
+8 卡实验、缩卡回放、双机放置和各输出文件的含义见[昇腾运行手册](ascend/README.md)。上游论文、CUDA/NCCL 实现和原始复现实验分别见[上游项目说明](README.upstream.md)和[上游 artifact 指南](README.artifact.md)。
 
-## Scope and assumptions
+## 来源和许可
 
-CrystalLLM targets training workloads whose operation and communication
-structure is repeatable across runs. Graphs must be recaptured when that
-structure changes. The current implementation supports PyTorch/NCCL workflows
-through the integrations shipped here; fused computation–communication kernels
-are outside the current prototype's coverage.
-
-Emulation is intended for inspecting selected ranks and evaluating system
-behavior over a limited execution window. Workloads with data-dependent changes
-to communication structure, studies of training convergence or numerical drift,
-and experiments requiring traffic or computation from every real rank need
-additional validation or full-scale execution. Replay represents the captured
-baseline and does not generate transient stragglers or rare failures.
-
-## Citation
-
-If CrystalLLM supports your research, please cite:
-
-```bibtex
-@inproceedings{crystalllm2026,
-  author    = {Shaoke Xi and ChonLam Lao and Boyi Jia and Jiaqi Gao and
-               Zhipeng Zhang and Jiamin Cao and Brian Sutioso and Erci Xu and
-               Minlan Yu and Kui Ren and Yong Li and Zhengping Qian and
-               Ennan Zhai and Jingren Zhou},
-  title     = {A Few GPUs, A Whole Lotta Scale: Faithful {LLM} Training
-               Emulation with {CrystalLLM}},
-  booktitle = {Proceedings of the Symposium on Operating Systems Principles},
-  year      = {2026},
-  doi       = {10.1145/3830418.3843852}
-}
-```
-
-## Contact
-
-For research questions and collaboration, contact Shaoke Xi ([@ShaokeXi](https://github.com/ShaokeXi), [shaoke.xsk@alibaba-inc.com](mailto:shaoke.xsk@alibaba-inc.com)), ChonLam Lao ([@laochonlam](https://github.com/laochonlam), [chonlam.lao@alibaba-inc.com](mailto:chonlam.lao@alibaba-inc.com)), Boyi Jia ([@ap0stader](https://github.com/ap0stader), [jiaboyi.jby@alibaba-inc.com](mailto:jiaboyi.jby@alibaba-inc.com)), or Jiaqi Gao ([@Gaojiaqi](https://github.com/Gaojiaqi), [jiaqi.g@alibaba-inc.com](mailto:jiaqi.g@alibaba-inc.com)).
-
-For questions, bug reports, and feature discussions, please open a
-[GitHub issue](https://github.com/AlibabaResearch/CrystalLLM/issues). For
-reproduction issues, include the backend, GPU and network configuration,
-software versions, reproduction steps, and relevant logs.
-
-## Contributing
-
-Contributions to documentation, reproducibility, and training-stack integrations
-are welcome. Please open an issue to discuss substantial changes before
-submitting a pull request.
-
-## License
-
-CrystalLLM-authored code is licensed under the [MIT License](LICENSE).
+本仓库从上游提交 [`79d7eb7`](https://github.com/AlibabaResearch/CrystalLLM/commit/79d7eb7b140bfafb5df4ec179ee690b964646aa6) 派生并保留其 Git 历史。CrystalLLM 代码采用 [MIT 许可证](LICENSE)，随仓提供的 NCCL 源码见[其许可证](nccl/LICENSE.txt)。
